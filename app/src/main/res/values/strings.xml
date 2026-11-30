@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">SaMiR</string>
+    <string name="tagline">Gmail-first encrypted messaging &amp; live WebRTC calls</string>
+    <string name="sign_in_google">Continue with Gmail</string>
+    <string name="nav_chats">Chats</string>
+    <string name="nav_stories">Stories</string>
+    <string name="nav_calls">Calls</string>
+    <string name="nav_explore">Explore</string>
+    <string name="nav_settings">Settings</string>
+    <string name="e2ee_badge">End-to-end encrypted via ECDH + AES-256</string>
+    <string name="ai_assistant_name">SaMiR AI</string>
+</resources>

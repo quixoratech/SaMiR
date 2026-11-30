@@ -1,0 +1,6 @@
+{
+  "name": "SaMiR",
+  "description": "Gmail-only Obsidian Glass Dark social messenger with real-time WebRTC audio/video calling, E2EE chats, groups, channels, stories, and Gemini AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
