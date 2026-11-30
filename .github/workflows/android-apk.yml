@@ -30,8 +30,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Install command-line tools and accept Android SDK licenses here.
-      # Install the exact SDK packages explicitly in the next step.
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
@@ -43,7 +41,13 @@ jobs:
         run: |
           set -euo pipefail
           sdkmanager --install "platforms;android-36.1" "build-tools;36.1.0"
+
+          # sdkmanager closes stdin after accepting all licenses. The upstream
+          # 'yes' process may then receive SIGPIPE; disable pipefail only here.
+          set +o pipefail
           yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+
           sdkmanager --list_installed
 
       - name: Set up Gradle 9.3.1
@@ -52,8 +56,6 @@ jobs:
           gradle-version: '9.3.1'
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
-      # The app's debug signing config expects this root-level file.
-      # Generate it on the runner; never commit a signing key to the repository.
       - name: Create debug signing key if missing
         shell: bash
         run: |
