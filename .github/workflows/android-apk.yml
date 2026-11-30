@@ -18,7 +18,7 @@ jobs:
   build-debug-apk:
     name: Build installable Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -30,14 +30,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK 36.1
+      # Install command-line tools and accept Android SDK licenses here.
+      # Install the exact SDK packages explicitly in the next step.
+      - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: |
-            platform-tools
-            platforms;android-36.1
-            build-tools;36.1.0
+          packages: ''
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-36.1" "build-tools;36.1.0"
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --list_installed
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -45,11 +52,12 @@ jobs:
           gradle-version: '9.3.1'
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
-      # The project defines a custom debug signing config that expects this file.
-      # It is intentionally generated on the runner and is never committed.
+      # The app's debug signing config expects this root-level file.
+      # Generate it on the runner; never commit a signing key to the repository.
       - name: Create debug signing key if missing
         shell: bash
         run: |
+          set -euo pipefail
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -62,22 +70,24 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build APK
+      - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace --build-cache
 
       - name: Verify APK was generated
         shell: bash
         run: |
+          set -euo pipefail
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
             echo "ERROR: Expected APK was not generated: $APK_PATH"
-            find app/build/outputs -maxdepth 5 -type f -print 2>/dev/null || true
+            find app/build/outputs -maxdepth 6 -type f -print 2>/dev/null || true
             exit 1
           fi
           echo "APK generated successfully: $APK_PATH"
           ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH"
 
-      - name: Upload installable APK
+      - name: Upload installable Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: SaMiR-debug-APK
