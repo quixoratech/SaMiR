@@ -3,8 +3,10 @@ package com.example.viewmodel
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.MediaCompression
 import com.example.data.model.CallSession
 import com.example.data.model.ContactEntry
 import com.example.data.model.Conversation
@@ -16,6 +18,7 @@ import com.example.data.repository.AuthRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +27,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.cancellation.CancellationException
 
 sealed interface UiState<out T> {
@@ -48,7 +52,7 @@ class MainViewModel(
     private val chatRepo: ChatRepository,
     private val callRepo: CallRepository,
     private val currentUserId: String,
-    appContext: Context
+    private val appContext: Context
 ) : ViewModel() {
 
     val publicProfile: StateFlow<UserPublic?> = authRepo.observePublicProfile(currentUserId)
@@ -178,13 +182,17 @@ class MainViewModel(
         title: String,
         description: String,
         memberIds: List<String>,
+        photoUri: Uri? = null,
         onCreated: (String) -> Unit
     ) {
         if (title.isBlank()) {
-            _statusBanner.value = "Title cannot be empty"
+            _statusBanner.value = "Group or channel name cannot be empty"
             return
         }
         viewModelScope.launch {
+            val photoB64 = photoUri?.let { uri ->
+                withContext(Dispatchers.IO) { MediaCompression.compressAvatarUri(appContext, uri) }
+            }
             val profile = publicProfile.value
             chatRepo.createGroupOrChannel(
                 myName = profile?.displayName ?: "SaMiR User",
@@ -193,7 +201,8 @@ class MainViewModel(
                 visibility = visibility,
                 title = title,
                 description = description,
-                memberIds = memberIds
+                memberIds = memberIds,
+                photoBase64 = photoB64
             ).onSuccess(onCreated)
                 .onFailure { _statusBanner.value = it.localizedMessage ?: "Creation failed" }
         }

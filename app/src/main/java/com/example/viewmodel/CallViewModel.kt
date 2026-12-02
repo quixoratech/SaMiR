@@ -1,8 +1,13 @@
 package com.example.viewmodel
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.NotificationActionBus
+import com.example.core.NotificationActionEvent
+import com.example.core.NotificationHelper
 import com.example.data.model.CallSession
 import com.example.data.repository.CallRepository
 import com.example.webrtc.WebRtcCallManager
@@ -31,7 +36,8 @@ data class ActiveCallUiState(
     val micMuted: Boolean = false,
     val speakerOn: Boolean = false,
     val cameraOn: Boolean = true,
-    val connectionQuality: String = "HD Encrypted"
+    val connectionQuality: String = "HD Encrypted",
+    val signalStrengthLevel: Int = 3
 )
 
 class CallViewModel(
@@ -63,6 +69,20 @@ class CallViewModel(
     private var currentParticipants: List<String> = emptyList()
     private var answerApplied = false
 
+    init {
+        viewModelScope.launch {
+            NotificationActionBus.events.collect { event ->
+                when (event) {
+                    is NotificationActionEvent.DeclineCall -> {
+                        if (_activeCall.value?.callId == event.callId) {
+                            cleanupCall()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun getOrCreateWebRtcManager(): WebRtcCallManager {
         return webRtcManager ?: WebRtcCallManager(
             context = appContext,
@@ -81,19 +101,44 @@ class CallViewModel(
                 }
             },
             onConnectionStateChanged = { state ->
-                val label = when (state) {
-                    PeerConnection.PeerConnectionState.CONNECTED -> "HD P2P Encrypted"
-                    PeerConnection.PeerConnectionState.CONNECTING -> "Negotiating ICE..."
-                    PeerConnection.PeerConnectionState.DISCONNECTED -> "Reconnecting..."
-                    PeerConnection.PeerConnectionState.FAILED -> "NAT Relay Needed"
-                    else -> "Securing Link..."
+                val netBars = measureDeviceNetworkBars()
+                val (label, bars) = when (state) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        val finalBars = netBars.coerceAtLeast(3)
+                        (if (finalBars >= 4) "HD P2P • Strong" else "HD P2P • Good") to finalBars
+                    }
+                    PeerConnection.PeerConnectionState.CONNECTING -> "Connecting..." to netBars.coerceAtMost(2).coerceAtLeast(1)
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> "Weak / Reconnecting" to 1
+                    PeerConnection.PeerConnectionState.FAILED -> "No Signal" to 0
+                    else -> "Securing Link..." to netBars.coerceAtLeast(2)
                 }
-                _activeCall.value = _activeCall.value?.copy(connectionQuality = label)
+                _activeCall.value = _activeCall.value?.copy(
+                    connectionQuality = label,
+                    signalStrengthLevel = bars
+                )
             },
             onRemoteVideoTrack = { track ->
                 _remoteVideoTrack.value = track
             }
         ).also { webRtcManager = it }
+    }
+
+    private fun measureDeviceNetworkBars(): Int {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return 0
+            val caps = cm.getNetworkCapabilities(network) ?: return 1
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return 0
+            val downKbps = caps.linkDownstreamBandwidthKbps
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && downKbps >= 10_000 -> 4
+                downKbps >= 5_000 -> 3
+                downKbps >= 1_000 -> 2
+                else -> 1
+            }
+        } catch (_: Exception) {
+            3
+        }
     }
 
     fun startOutgoingCall(
@@ -110,6 +155,7 @@ class CallViewModel(
 
         val rtc = getOrCreateWebRtcManager()
         rtc.startSession(isVideo = isVideo, localRenderer = localRenderer)
+        val initialBars = measureDeviceNetworkBars()
 
         viewModelScope.launch {
             callRepo.createCall(
@@ -125,7 +171,9 @@ class CallViewModel(
                     isIncoming = false,
                     status = "ringing",
                     speakerOn = isVideo,
-                    cameraOn = isVideo
+                    cameraOn = isVideo,
+                    connectionQuality = if (initialBars >= 3) "Ringing • Strong" else "Ringing...",
+                    signalStrengthLevel = initialBars
                 )
                 rtc.createOffer { offerSdp ->
                     viewModelScope.launch { callRepo.updateOfferSdp(callId, offerSdp) }
@@ -136,10 +184,12 @@ class CallViewModel(
     }
 
     fun showIncomingCall(session: CallSession) {
+        if (_activeCall.value?.callId == session.id) return
         if (_activeCall.value != null) return
         currentParticipants = session.participantUids
         answerApplied = false
         processedCandidateIds.clear()
+        val initialBars = measureDeviceNetworkBars()
         _activeCall.value = ActiveCallUiState(
             callId = session.id,
             peerName = session.callerName,
@@ -147,16 +197,31 @@ class CallViewModel(
             isIncoming = true,
             status = "ringing",
             speakerOn = session.callType.contains("video", ignoreCase = true),
-            cameraOn = session.callType.contains("video", ignoreCase = true)
+            cameraOn = session.callType.contains("video", ignoreCase = true),
+            connectionQuality = "Encrypted Ring",
+            signalStrengthLevel = initialBars
         )
     }
 
     fun acceptIncomingCall(session: CallSession, localRenderer: SurfaceViewRenderer? = null) {
+        NotificationHelper.cancelCallNotification(appContext, session.id)
         val isVideo = session.callType.contains("video", ignoreCase = true)
         currentParticipants = session.participantUids
         val rtc = getOrCreateWebRtcManager()
         rtc.startSession(isVideo = isVideo, localRenderer = localRenderer)
-        _activeCall.value = _activeCall.value?.copy(isIncoming = false, status = "active")
+        val bars = measureDeviceNetworkBars()
+        _activeCall.value = (_activeCall.value ?: ActiveCallUiState(
+            callId = session.id,
+            peerName = session.callerName,
+            callType = session.callType,
+            speakerOn = isVideo,
+            cameraOn = isVideo
+        )).copy(
+            isIncoming = false,
+            status = "active",
+            connectionQuality = if (bars >= 3) "HD P2P • Good" else "Connecting...",
+            signalStrengthLevel = bars
+        )
         startTimer()
 
         val offer = session.offerSdp
@@ -171,6 +236,7 @@ class CallViewModel(
     }
 
     fun declineIncomingCall(callId: String) {
+        NotificationHelper.cancelCallNotification(appContext, callId)
         viewModelScope.launch {
             callRepo.updateCallStatus(callId, "declined", 0L)
             cleanupCall()
@@ -179,6 +245,7 @@ class CallViewModel(
 
     fun endCall() {
         val current = _activeCall.value ?: return
+        NotificationHelper.cancelCallNotification(appContext, current.callId)
         val status = if (current.durationSec > 0L) "ended" else "missed"
         viewModelScope.launch {
             callRepo.updateCallStatus(current.callId, status, current.durationSec)
@@ -226,6 +293,7 @@ class CallViewModel(
                         startTimer()
                     }
                 } else if (session.status in listOf("ended", "declined", "missed")) {
+                    NotificationHelper.cancelCallNotification(appContext, callId)
                     cleanupCall()
                 }
             }
@@ -252,12 +320,18 @@ class CallViewModel(
             while (true) {
                 delay(1000L)
                 val cur = _activeCall.value ?: break
-                _activeCall.value = cur.copy(durationSec = cur.durationSec + 1L)
+                val netBars = measureDeviceNetworkBars()
+                _activeCall.value = cur.copy(
+                    durationSec = cur.durationSec + 1L,
+                    signalStrengthLevel = if (cur.status == "active") netBars.coerceAtLeast(1) else cur.signalStrengthLevel
+                )
             }
         }
     }
 
     private fun cleanupCall() {
+        val cid = _activeCall.value?.callId
+        if (!cid.isNullOrBlank()) NotificationHelper.cancelCallNotification(appContext, cid)
         timerJob?.cancel()
         timerJob = null
         sessionJob?.cancel()

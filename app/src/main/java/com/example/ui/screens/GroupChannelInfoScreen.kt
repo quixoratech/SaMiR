@@ -3,6 +3,10 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -69,6 +73,13 @@ fun GroupChannelInfoScreen(
 
     val room = conv
     val isAdmin = room != null && currentUserId in room.adminUids
+    val groupPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.updateGroupPhoto(uri)
+        }
+    }
 
     var title by remember(room?.id) { mutableStateOf(room?.title.orEmpty()) }
     var description by remember(room?.id) { mutableStateOf(room?.description.orEmpty()) }
@@ -103,7 +114,24 @@ fun GroupChannelInfoScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            SaMiRAvatar(name = room.title, colorIndex = room.avatarColor, size = 72.dp)
+                            SaMiRAvatar(
+                                name = room.title,
+                                colorIndex = room.avatarColor,
+                                size = 76.dp,
+                                photoBase64 = room.photoBase64
+                            )
+                            if (isAdmin) {
+                                TextButton(
+                                    onClick = {
+                                        groupPhotoPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("change_group_photo_button")
+                                ) {
+                                    Text("Change Group Photo")
+                                }
+                            }
                             Text(room.title, style = MaterialTheme.typography.headlineSmall)
                             Text(
                                 "${room.type.uppercase()} • ${room.visibility.uppercase()} • ${room.memberUids.size} members",

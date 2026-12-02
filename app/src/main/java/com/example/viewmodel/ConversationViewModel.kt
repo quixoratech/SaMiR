@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.CryptoEngine
@@ -15,17 +16,35 @@ import com.example.data.repository.AiRepository
 import com.example.data.repository.AuthRepository
 import com.example.data.repository.ChatRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
+
+sealed interface SmartRepliesUiState {
+    data object Idle : SmartRepliesUiState
+    data object Loading : SmartRepliesUiState
+    data class Success(val replies: List<String>) : SmartRepliesUiState
+    data class Error(val message: String) : SmartRepliesUiState
+}
 
 class ConversationViewModel(
     private val convId: String,
@@ -54,8 +73,37 @@ class ConversationViewModel(
         .catch { e -> rethrowIfPureCancellation(e) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    private val _peerProfile = MutableStateFlow<UserPublic?>(null)
-    val peerProfile: StateFlow<UserPublic?> = _peerProfile.asStateFlow()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val peerProfile: StateFlow<UserPublic?> = conversation
+        .map { conv ->
+            if (conv?.type == "direct") conv.memberUids.firstOrNull { it != currentUserId } else null
+        }
+        .distinctUntilChanged()
+        .flatMapLatest { peerUid ->
+            if (peerUid.isNullOrBlank()) flowOf(null)
+            else authRepo.observePeerPublicProfile(peerUid)
+        }
+        .catch { e -> rethrowIfPureCancellation(e) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    val typingDisplayNames: StateFlow<List<String>> = combine(
+        conversation,
+        members,
+        peerProfile,
+        messagesState
+    ) { conv, memberList, peer, msgState ->
+        val typingIds = conv?.typingUids?.filter { it != currentUserId }.orEmpty()
+        if (typingIds.isEmpty()) return@combine emptyList()
+        val msgs = (msgState as? UiState.Success)?.data.orEmpty()
+        typingIds.map { uid ->
+            val member = memberList.firstOrNull { it.memberUid == uid }
+            member?.displayName?.takeIf { it.isNotBlank() && it != "Member" }
+                ?: (if (conv?.type == "direct" && peer?.userId == uid) peer.displayName.takeIf { it.isNotBlank() } else null)
+                ?: msgs.lastOrNull { it.senderUid == uid }?.senderName?.takeIf { it.isNotBlank() }
+                ?: member?.username?.takeIf { it.isNotBlank() && it != "member" }
+                ?: "Someone"
+        }.distinct()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     private val _draftText = MutableStateFlow("")
     val draftText: StateFlow<String> = _draftText.asStateFlow()
@@ -66,8 +114,11 @@ class ConversationViewModel(
     private val _editingMessage = MutableStateFlow<ChatMessage?>(null)
     val editingMessage: StateFlow<ChatMessage?> = _editingMessage.asStateFlow()
 
-    private val _smartReplies = MutableStateFlow<List<String>>(emptyList())
-    val smartReplies: StateFlow<List<String>> = _smartReplies.asStateFlow()
+    private val _smartRepliesState = MutableStateFlow<SmartRepliesUiState>(SmartRepliesUiState.Idle)
+    val smartRepliesState: StateFlow<SmartRepliesUiState> = _smartRepliesState.asStateFlow()
+
+    private var smartReplyJob: Job? = null
+    private var lastAutoAnalyzedMsgId: String? = null
 
     private val _aiOutputBanner = MutableStateFlow<String?>(null)
     val aiOutputBanner: StateFlow<String?> = _aiOutputBanner.asStateFlow()
@@ -84,41 +135,63 @@ class ConversationViewModel(
     private val _isRecordingVoice = MutableStateFlow(false)
     val isRecordingVoice: StateFlow<Boolean> = _isRecordingVoice.asStateFlow()
 
+    private val _isHoldingVoiceRecord = MutableStateFlow(false)
+    val isHoldingVoiceRecord: StateFlow<Boolean> = _isHoldingVoiceRecord.asStateFlow()
+
+    val recordingAmplitudes: StateFlow<List<Float>> = voiceManager.recordingAmplitudes
+    val recordingElapsedSec: StateFlow<Int> = voiceManager.recordingElapsedSec
+
     private val _playingMsgId = MutableStateFlow<String?>(null)
     val playingMsgId: StateFlow<String?> = _playingMsgId.asStateFlow()
+
+    val playbackProgress: StateFlow<Float> = voiceManager.playbackProgress
+    val playbackPositionSec: StateFlow<Int> = voiceManager.playbackPositionSec
+    val playbackDurationSec: StateFlow<Int> = voiceManager.playbackDurationSec
+    val livePlaybackAmplitude: StateFlow<Float> = voiceManager.livePlaybackAmplitude
+    val voiceWaveforms: StateFlow<Map<String, List<Float>>> = voiceManager.waveformCache
 
     private val _playbackSpeed = MutableStateFlow(1.0f)
     val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
 
+    private var typingIdleJob: Job? = null
+    @Volatile
+    private var currentlyTyping = false
+
     init {
         viewModelScope.launch {
             _draftText.value = chatRepo.getDraft(convId)
-        }
-        viewModelScope.launch {
-            conversation.collect { conv ->
-                if (conv != null && conv.type == "direct" && _peerProfile.value == null) {
-                    val peerUid = conv.memberUids.firstOrNull { it != currentUserId }
-                    if (!peerUid.isNullOrBlank()) {
-                        authRepo.getPeerPublicProfile(peerUid).onSuccess { _peerProfile.value = it }
-                    }
-                }
-            }
         }
     }
 
     fun decryptMessageText(msg: ChatMessage): String {
         if (msg.deleted) return "This message was deleted"
         if (!msg.encrypted || msg.ciphertext.isNullOrBlank() || msg.iv.isNullOrBlank()) return msg.text
-        val peerKey = _peerProfile.value?.publicKey ?: return msg.text
+        val peerKey = peerProfile.value?.publicKey ?: return msg.text
         return CryptoEngine.decryptFromPeer(appContext, currentUserId, peerKey, msg.ciphertext, msg.iv)
             ?: msg.text
     }
 
     fun onDraftChanged(value: String) {
         _draftText.value = value
+        typingIdleJob?.cancel()
         viewModelScope.launch {
             chatRepo.saveDraft(convId, value)
-            chatRepo.setTyping(convId, value.isNotBlank())
+            if (value.isNotBlank()) {
+                currentlyTyping = true
+                chatRepo.setTyping(convId, true)
+            } else if (currentlyTyping) {
+                currentlyTyping = false
+                chatRepo.setTyping(convId, false)
+            }
+        }
+        if (value.isNotBlank()) {
+            typingIdleJob = viewModelScope.launch {
+                delay(4000L)
+                if (currentlyTyping) {
+                    currentlyTyping = false
+                    chatRepo.setTyping(convId, false)
+                }
+            }
         }
     }
 
@@ -148,6 +221,8 @@ class ConversationViewModel(
 
         val editing = _editingMessage.value
         if (editing != null) {
+            typingIdleJob?.cancel()
+            currentlyTyping = false
             viewModelScope.launch {
                 chatRepo.editMessage(convId, editing.id, text)
                 _editingMessage.value = null
@@ -160,6 +235,8 @@ class ConversationViewModel(
         val reply = _replyingTo.value
         _draftText.value = ""
         _replyingTo.value = null
+        typingIdleJob?.cancel()
+        currentlyTyping = false
         viewModelScope.launch {
             chatRepo.setTyping(convId, false)
             chatRepo.sendMessage(
@@ -167,7 +244,7 @@ class ConversationViewModel(
                 senderName = senderName,
                 type = "text",
                 plaintext = text,
-                peerPublicKey = _peerProfile.value?.publicKey,
+                peerPublicKey = peerProfile.value?.publicKey,
                 replyToId = reply?.id,
                 replyToPreview = reply?.let { "${it.senderName}: ${decryptMessageText(it).take(60)}" },
                 silent = silent,
@@ -277,43 +354,152 @@ class ConversationViewModel(
         }
     }
 
+    fun startHoldVoiceRecording(): Boolean {
+        if (_isRecordingVoice.value) return true
+        val started = voiceManager.startRecording()
+        _isRecordingVoice.value = started
+        _isHoldingVoiceRecord.value = started
+        if (!started) _aiOutputBanner.value = "Microphone permission needed to record voice notes."
+        return started
+    }
+
+    fun promoteHoldToHandsFree() {
+        if (_isRecordingVoice.value) {
+            _isHoldingVoiceRecord.value = false
+        }
+    }
+
+    fun finishHoldVoiceRecording(senderName: String, cancelled: Boolean) {
+        if (!_isRecordingVoice.value) return
+        _isHoldingVoiceRecord.value = false
+        _isRecordingVoice.value = false
+        if (cancelled) {
+            voiceManager.stopRecordingAndDiscard()
+        } else {
+            finishAndUploadVoiceNote(senderName)
+        }
+    }
+
     fun toggleVoiceRecording(senderName: String) {
         if (!_isRecordingVoice.value) {
+            _isHoldingVoiceRecord.value = false
             val started = voiceManager.startRecording()
             _isRecordingVoice.value = started
             if (!started) _aiOutputBanner.value = "Microphone permission needed to record voice notes."
         } else {
+            _isHoldingVoiceRecord.value = false
             _isRecordingVoice.value = false
-            val recorded = voiceManager.stopRecordingAndEncode()
-            val conv = conversation.value ?: return
-            if (recorded != null) {
-                val (b64, durationSec) = recorded
-                viewModelScope.launch {
+            finishAndUploadVoiceNote(senderName)
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        _isHoldingVoiceRecord.value = false
+        _isRecordingVoice.value = false
+        voiceManager.stopRecordingAndDiscard()
+    }
+
+    private fun finishAndUploadVoiceNote(senderName: String) {
+        val recorded = voiceManager.stopRecordingToFile()
+        val conv = conversation.value
+        if (recorded == null || conv == null) {
+            recorded?.file?.delete()
+            if (recorded == null) {
+                _aiOutputBanner.value = "Voice note was empty or too long."
+            }
+            return
+        }
+        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        if (recorded.waveform.isNotEmpty()) {
+            voiceManager.cacheWaveform(msgId, recorded.waveform)
+        }
+        viewModelScope.launch {
+            _uploadProgress.value = 0.35f
+            try {
+                val uploadResult = withContext(Dispatchers.IO) {
+                    chatRepo.uploadVoiceNoteToStorage(conv.id, msgId, recorded.file)
+                }
+                val fileSize = recorded.file.length()
+                if (uploadResult.isSuccess) {
+                    val downloadUrl = uploadResult.getOrNull().orEmpty()
+                    _uploadProgress.value = 0.85f
                     chatRepo.sendMessage(
                         conv = conv,
                         senderName = senderName,
                         type = "voice",
-                        plaintext = "Voice note (${durationSec}s)",
+                        plaintext = "Voice note (${recorded.durationSec}s)",
                         mediaName = "voice_note.m4a",
                         mediaMimeType = "audio/mp4",
-                        mediaDurationSec = durationSec.toLong(),
-                        mediaInlineBase64 = b64
-                    )
+                        mediaSizeBytes = fileSize,
+                        mediaDurationSec = recorded.durationSec.toLong(),
+                        mediaUrl = downloadUrl,
+                        msgIdOverride = msgId
+                    ).onFailure { err ->
+                        _aiOutputBanner.value = err.localizedMessage ?: "Failed to send voice note."
+                    }
+                } else {
+                    val storageError = uploadResult.exceptionOrNull()
+                    if (fileSize <= 400_000L) {
+                        val b64 = withContext(Dispatchers.IO) {
+                            runCatching {
+                                Base64.encodeToString(recorded.file.readBytes(), Base64.NO_WRAP)
+                            }.getOrNull()
+                        }
+                        if (!b64.isNullOrBlank()) {
+                            _uploadProgress.value = 0.85f
+                            chatRepo.sendMessage(
+                                conv = conv,
+                                senderName = senderName,
+                                type = "voice",
+                                plaintext = "Voice note (${recorded.durationSec}s)",
+                                mediaName = "voice_note.m4a",
+                                mediaMimeType = "audio/mp4",
+                                mediaSizeBytes = fileSize,
+                                mediaDurationSec = recorded.durationSec.toLong(),
+                                mediaInlineBase64 = b64,
+                                msgIdOverride = msgId
+                            )
+                            _aiOutputBanner.value =
+                                "Firebase Storage unavailable (enable Storage in Firebase Console) — sent local voice fallback."
+                        } else {
+                            _aiOutputBanner.value =
+                                storageError?.localizedMessage ?: "Firebase Storage upload failed."
+                        }
+                    } else {
+                        _aiOutputBanner.value = storageError?.localizedMessage
+                            ?: "Firebase Storage upload failed (enable Storage in Firebase Console)."
+                    }
                 }
-            } else {
-                _aiOutputBanner.value = "Voice note was empty or too long."
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    recorded.file.delete()
+                }
+                _uploadProgress.value = null
             }
         }
     }
 
+    fun ensureVoiceWaveform(msg: ChatMessage) {
+        if (msg.mediaUrl.isNullOrBlank() && msg.mediaInlineBase64.isNullOrBlank()) return
+        viewModelScope.launch {
+            voiceManager.ensureWaveformLoaded(msg.id, msg.mediaUrl, msg.mediaInlineBase64)
+        }
+    }
+
+    fun seekVoicePlayback(msg: ChatMessage, fraction: Float) {
+        if (_playingMsgId.value == msg.id) {
+            voiceManager.seekTo(msg.id, fraction)
+        }
+    }
+
     fun toggleVoicePlayback(msg: ChatMessage) {
-        val b64 = msg.mediaInlineBase64 ?: return
+        if (msg.mediaUrl.isNullOrBlank() && msg.mediaInlineBase64.isNullOrBlank()) return
         if (_playingMsgId.value == msg.id) {
             voiceManager.stopPlayback()
             _playingMsgId.value = null
         } else {
             _playingMsgId.value = msg.id
-            voiceManager.playBase64Audio(msg.id, b64, _playbackSpeed.value) {
+            voiceManager.playAudio(msg.id, msg.mediaUrl, msg.mediaInlineBase64, _playbackSpeed.value) {
                 _playingMsgId.value = null
             }
         }
@@ -375,11 +561,17 @@ class ConversationViewModel(
         viewModelScope.launch { chatRepo.votePoll(convId, msg, index) }
     }
 
-    fun markMessagesRead(messages: List<ChatMessage>) {
+    fun markMessagesRead(messages: List<ChatMessage>, myReadReceiptsEnabled: Boolean = true) {
+        val convType = conversation.value?.type
+        val sendReadReceipt = (convType != "direct") || myReadReceiptsEnabled
         viewModelScope.launch {
-            messages.filter { it.senderUid != currentUserId && currentUserId !in it.readByUids }
-                .takeLast(10)
-                .forEach { chatRepo.markRead(convId, it) }
+            messages.filter { msg ->
+                msg.senderUid != currentUserId &&
+                    !msg.deleted &&
+                    (currentUserId !in msg.deliveredToUids ||
+                        !msg.deliveredAtMillis.containsKey(currentUserId) ||
+                        (sendReadReceipt && (currentUserId !in msg.readByUids || !msg.readAtMillis.containsKey(currentUserId))))
+            }.forEach { chatRepo.markRead(convId, it, sendReadReceipt = sendReadReceipt) }
         }
     }
 
@@ -393,13 +585,40 @@ class ConversationViewModel(
 
     fun forwardToConversation(targetConv: Conversation, msg: ChatMessage, senderName: String) {
         viewModelScope.launch {
+            val resolvedMedia = msg.mediaInlineBase64
+                ?: _chunkMediaCache.value[msg.id]
+                ?: if (msg.hasChunkedMedia) chatRepo.loadChunkedMedia(convId, msg.id) else null
+            val inlineB64 = if (resolvedMedia != null && resolvedMedia.length <= 500_000) resolvedMedia else null
+            val chunkedMedia = if (resolvedMedia != null && resolvedMedia.length > 500_000) resolvedMedia.chunked(450_000) else emptyList()
+            val originalTs = when {
+                msg.forwardedOriginalTimestampMillis > 0L -> msg.forwardedOriginalTimestampMillis
+                msg.createdAt != null -> msg.createdAt.toDate().time
+                else -> System.currentTimeMillis()
+            }
+            val originalSender = msg.forwardedFrom?.takeIf { it.isNotBlank() } ?: msg.senderName
+            val plain = if (msg.type == "text") decryptMessageText(msg) else msg.text
+
             chatRepo.sendMessage(
                 conv = targetConv,
                 senderName = senderName,
-                type = "text",
-                plaintext = decryptMessageText(msg),
-                forwardedFrom = msg.senderName
+                type = msg.type,
+                plaintext = plain,
+                peerPublicKey = if (targetConv.id == convId) peerProfile.value?.publicKey else null,
+                forwardedFrom = originalSender,
+                forwardedOriginalTimestampMillis = originalTs,
+                mediaName = msg.mediaName,
+                mediaMimeType = msg.mediaMimeType,
+                mediaSizeBytes = msg.mediaSizeBytes,
+                mediaDurationSec = msg.mediaDurationSec,
+                mediaInlineBase64 = inlineB64,
+                mediaUrl = msg.mediaUrl,
+                mediaChunks = chunkedMedia,
+                pollQuestion = msg.pollQuestion,
+                pollOptions = msg.pollOptions,
+                pollQuiz = msg.pollQuiz,
+                pollCorrectIndex = msg.pollCorrectIndex
             ).onSuccess { _aiOutputBanner.value = "Forwarded to ${targetConv.title}" }
+                .onFailure { _aiOutputBanner.value = it.localizedMessage ?: "Forward failed" }
         }
     }
 
@@ -419,9 +638,17 @@ class ConversationViewModel(
     }
 
     fun transcribeVoiceMessage(msg: ChatMessage) {
-        val b64 = msg.mediaInlineBase64 ?: return
+        if (msg.mediaUrl.isNullOrBlank() && msg.mediaInlineBase64.isNullOrBlank()) return
         viewModelScope.launch {
             _aiOutputBanner.value = "Transcribing voice note with Gemini..."
+            val b64 = msg.mediaInlineBase64 ?: run {
+                val bytes = voiceManager.resolveAudioBytes(msg.id, msg.mediaUrl, null)
+                if (bytes != null) Base64.encodeToString(bytes, Base64.NO_WRAP) else null
+            }
+            if (b64.isNullOrBlank()) {
+                _aiOutputBanner.value = "Unable to download voice audio for transcription."
+                return@launch
+            }
             aiRepo.transcribeVoiceNote(b64)
                 .onSuccess { text ->
                     _translations.value = _translations.value + (msg.id to "Transcript: $text")
@@ -456,12 +683,100 @@ class ConversationViewModel(
         }
     }
 
-    fun refreshSmartReplies(messages: List<ChatMessage>) {
-        val contextText = messages.takeLast(6).joinToString("\n") { "${it.senderName}: ${decryptMessageText(it)}" }
-        if (contextText.isBlank()) return
+    fun maybeAutoRefreshSmartReplies(messages: List<ChatMessage>) {
+        val latestMsg = messages.lastOrNull { !it.deleted } ?: return
+        if (latestMsg.senderUid == currentUserId) {
+            // User already replied to the latest message; clear stale auto-suggestions
+            if (lastAutoAnalyzedMsgId != null && _smartRepliesState.value is SmartRepliesUiState.Success) {
+                _smartRepliesState.value = SmartRepliesUiState.Idle
+            }
+            return
+        }
+        if (latestMsg.encrypted && peerProfile.value?.publicKey.isNullOrBlank()) {
+            // Wait until peer public key loads so we analyze the decrypted text
+            return
+        }
+        if (latestMsg.id == lastAutoAnalyzedMsgId) return
+        lastAutoAnalyzedMsgId = latestMsg.id
+        refreshSmartReplies(messages, isManual = false)
+    }
+
+    fun refreshSmartReplies(messages: List<ChatMessage>, isManual: Boolean = true) {
+        val lastReceived = messages.lastOrNull { it.senderUid != currentUserId && !it.deleted }
+        if (lastReceived == null) {
+            if (isManual) {
+                _smartRepliesState.value = SmartRepliesUiState.Error("No received message to suggest replies for yet.")
+            }
+            return
+        }
+        lastAutoAnalyzedMsgId = lastReceived.id
+
+        val lastSummary = describeMessageForAi(lastReceived)
+        if (lastSummary.isBlank()) return
+
+        val recentContext = messages
+            .filter { !it.deleted }
+            .takeLast(6)
+            .dropLastWhile { it.id == lastReceived.id }
+            .joinToString("\n") { "${it.senderName}: ${describeMessageForAi(it)}" }
+
+        smartReplyJob?.cancel()
+        smartReplyJob = viewModelScope.launch {
+            _smartRepliesState.value = SmartRepliesUiState.Loading
+            aiRepo.generateSmartReplies(
+                lastReceivedMessage = lastSummary,
+                lastSenderName = lastReceived.senderName,
+                recentContext = recentContext
+            ).onSuccess { replies ->
+                _smartRepliesState.value = SmartRepliesUiState.Success(replies.take(3))
+            }.onFailure { err ->
+                _smartRepliesState.value = SmartRepliesUiState.Error(
+                    err.localizedMessage ?: "Unable to generate smart replies."
+                )
+            }
+        }
+    }
+
+    fun sendSmartReply(replyText: String, senderName: String, silent: Boolean = false) {
+        val conv = conversation.value ?: return
+        val clean = replyText.trim()
+        if (clean.isBlank()) return
+        val reply = _replyingTo.value
+        _replyingTo.value = null
+        _smartRepliesState.value = SmartRepliesUiState.Idle
+        typingIdleJob?.cancel()
+        currentlyTyping = false
         viewModelScope.launch {
-            aiRepo.generateSmartReplies(contextText)
-                .onSuccess { _smartReplies.value = it }
+            chatRepo.setTyping(convId, false)
+            chatRepo.sendMessage(
+                conv = conv,
+                senderName = senderName,
+                type = "text",
+                plaintext = clean,
+                peerPublicKey = peerProfile.value?.publicKey,
+                replyToId = reply?.id,
+                replyToPreview = reply?.let { "${it.senderName}: ${decryptMessageText(it).take(60)}" },
+                silent = silent
+            )
+        }
+    }
+
+    fun dismissSmartRepliesError() {
+        if (_smartRepliesState.value is SmartRepliesUiState.Error) {
+            _smartRepliesState.value = SmartRepliesUiState.Idle
+        }
+    }
+
+    private fun describeMessageForAi(msg: ChatMessage): String {
+        val transcript = _translations.value[msg.id]
+        return when (msg.type) {
+            "voice" -> transcript ?: "Sent a ${msg.mediaDurationSec}s voice message"
+            "image" -> if (msg.viewOnce) "Sent a view-once photo" else "Sent a photo (${msg.mediaName ?: "image"})"
+            "file" -> "Sent a file: ${msg.mediaName ?: "document"}"
+            "poll", "quiz" -> "Created a ${msg.type}: ${msg.pollQuestion ?: msg.text}"
+            "location" -> "Shared current location"
+            "contact" -> "Shared contact: ${msg.text}"
+            else -> decryptMessageText(msg)
         }
     }
 
@@ -480,6 +795,19 @@ class ConversationViewModel(
                 convId, title, description, rulesText, announcementOnly, allowMemberMedia, allowMemberPolls, slowModeSeconds
             ).onSuccess { _aiOutputBanner.value = "Settings updated" }
                 .onFailure { _aiOutputBanner.value = it.localizedMessage ?: "Failed to update settings" }
+        }
+    }
+
+    fun updateGroupPhoto(uri: Uri) {
+        viewModelScope.launch {
+            val b64 = withContext(Dispatchers.IO) { MediaCompression.compressAvatarUri(appContext, uri) }
+            if (b64.isNullOrBlank()) {
+                _aiOutputBanner.value = "Could not process selected photo"
+                return@launch
+            }
+            chatRepo.updateGroupPhoto(convId, b64)
+                .onSuccess { _aiOutputBanner.value = "Group profile photo updated" }
+                .onFailure { _aiOutputBanner.value = it.localizedMessage ?: "Failed to update group photo" }
         }
     }
 
@@ -510,6 +838,13 @@ class ConversationViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        typingIdleJob?.cancel()
+        if (currentlyTyping) {
+            currentlyTyping = false
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                chatRepo.setTyping(convId, false)
+            }
+        }
         voiceManager.stopPlayback()
         voiceManager.stopRecordingAndDiscard()
     }

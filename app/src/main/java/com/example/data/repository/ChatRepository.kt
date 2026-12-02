@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.net.Uri
 import com.example.R
 import com.example.core.CryptoEngine
 import com.example.core.OperationType
@@ -25,10 +26,13 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
+import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.storage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.io.File
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -36,7 +40,8 @@ class ChatRepository(
     private val db: FirebaseFirestore,
     private val localDb: SaMiRDatabase,
     private val appContext: Context,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val storage: FirebaseStorage = Firebase.storage
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(context.applicationContext.getString(R.string.firestore_database_id)),
@@ -193,7 +198,8 @@ class ChatRepository(
         visibility: String,
         title: String,
         description: String,
-        memberIds: List<String>
+        memberIds: List<String>,
+        photoBase64: String? = null
     ): Result<String> {
         val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
         val convId = "${type}_${UUID.randomUUID().toString().replace("-", "").take(16)}"
@@ -208,6 +214,7 @@ class ChatRepository(
                 "rulesText" to "Be respectful and stay on topic.",
                 "inviteCode" to inviteCode,
                 "avatarColor" to ((title.hashCode() and 0x7FFFFFFF) % 8).toLong(),
+                "photoBase64" to photoBase64?.takeIf { it.isNotBlank() }?.take(200_000),
                 "ownerUid" to uid,
                 "adminUids" to listOf(uid),
                 "memberUids" to allMembers,
@@ -337,6 +344,30 @@ class ChatRepository(
             ).await()
     }
 
+    suspend fun uploadVoiceNoteToStorage(
+        convId: String,
+        msgId: String,
+        audioFile: File
+    ): Result<String> {
+        val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+        return try {
+            val storageRef = storage.reference
+                .child("voice_notes")
+                .child(convId)
+                .child("${uid}_$msgId.m4a")
+            val metadata = com.google.firebase.storage.storageMetadata {
+                contentType = "audio/mp4"
+            }
+            storageRef.putFile(Uri.fromFile(audioFile), metadata).await()
+            val downloadUrl = storageRef.downloadUrl.await().toString()
+            Result.success(downloadUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun sendMessage(
         conv: Conversation,
         senderName: String,
@@ -346,11 +377,13 @@ class ChatRepository(
         replyToId: String? = null,
         replyToPreview: String? = null,
         forwardedFrom: String? = null,
+        forwardedOriginalTimestampMillis: Long = 0L,
         mediaName: String? = null,
         mediaMimeType: String? = null,
         mediaSizeBytes: Long = 0L,
         mediaDurationSec: Long = 0L,
         mediaInlineBase64: String? = null,
+        mediaUrl: String? = null,
         mediaChunks: List<String> = emptyList(),
         viewOnce: Boolean = false,
         silent: Boolean = false,
@@ -358,18 +391,20 @@ class ChatRepository(
         pollQuestion: String? = null,
         pollOptions: List<String> = emptyList(),
         pollQuiz: Boolean = false,
-        pollCorrectIndex: Long = -1L
+        pollCorrectIndex: Long = -1L,
+        msgIdOverride: String? = null
     ): Result<String> {
         val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
-        val msgId = "m_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        val msgId = msgIdOverride ?: "m_${UUID.randomUUID().toString().replace("-", "").take(18)}"
         val path = "conversations/${conv.id}/messages/$msgId"
 
         val encryptedPair = if (conv.type == "direct" && !peerPublicKey.isNullOrBlank() && type == "text" && plaintext.isNotBlank()) {
             CryptoEngine.encryptForPeer(appContext, uid, peerPublicKey, plaintext)
         } else null
 
+        val now = System.currentTimeMillis()
         val expiresAtMillis = if (conv.disappearingSeconds > 0L) {
-            System.currentTimeMillis() + (conv.disappearingSeconds * 1000L)
+            now + (conv.disappearingSeconds * 1000L)
         } else 0L
 
         return try {
@@ -386,10 +421,13 @@ class ChatRepository(
                 "replyToId" to replyToId,
                 "replyToPreview" to replyToPreview?.take(200),
                 "forwardedFrom" to forwardedFrom?.take(80),
+                "forwardedOriginalTimestampMillis" to forwardedOriginalTimestampMillis,
                 "reactions" to emptyMap<String, String>(),
                 "starredByUids" to emptyList<String>(),
                 "readByUids" to listOf(uid),
                 "deliveredToUids" to listOf(uid),
+                "readAtMillis" to mapOf(uid to now),
+                "deliveredAtMillis" to mapOf(uid to now),
                 "pollQuestion" to pollQuestion?.take(300),
                 "pollOptions" to if (pollOptions.isNotEmpty()) pollOptions.take(10) else null,
                 "pollVotes" to if (pollOptions.isNotEmpty()) emptyMap<String, Long>() else null,
@@ -400,6 +438,7 @@ class ChatRepository(
                 "mediaSizeBytes" to mediaSizeBytes,
                 "mediaDurationSec" to mediaDurationSec,
                 "mediaInlineBase64" to mediaInlineBase64?.take(600_000),
+                "mediaUrl" to mediaUrl?.take(2048),
                 "hasChunkedMedia" to mediaChunks.isNotEmpty(),
                 "viewOnce" to viewOnce,
                 "viewedByUids" to emptyList<String>(),
@@ -542,17 +581,59 @@ class ChatRepository(
     suspend fun deleteMessage(convId: String, msgId: String): Result<Unit> =
         updateMessageFields(convId, msgId, mapOf("deleted" to true, "text" to "This message was deleted"))
 
-    suspend fun markRead(convId: String, msg: ChatMessage): Result<Unit> {
+    suspend fun markDelivered(convId: String, msg: ChatMessage): Result<Unit> {
         val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
-        if (uid in msg.readByUids) return Result.success(Unit)
-        val newReads = (msg.readByUids + uid).distinct()
-        val newDelivered = (msg.deliveredToUids + uid).distinct()
+        if (uid == msg.senderUid) return Result.success(Unit)
+        if (uid in msg.deliveredToUids && msg.deliveredAtMillis.containsKey(uid)) return Result.success(Unit)
+        val ts = msg.deliveredAtMillis[uid] ?: System.currentTimeMillis()
         return updateMessageFields(
             convId,
             msg.id,
-            mapOf("readByUids" to newReads, "deliveredToUids" to newDelivered)
+            mapOf(
+                "deliveredToUids" to FieldValue.arrayUnion(uid),
+                "deliveredAtMillis.$uid" to ts
+            )
         )
     }
+
+    suspend fun markIncomingMessagesDelivered(convId: String) {
+        val uid = auth.currentUser?.uid ?: return
+        runCatching {
+            val snap = db.collection("conversations").document(convId)
+                .collection("messages")
+                .whereArrayContains("memberUids", uid)
+                .get()
+                .await()
+            val pending = snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .filter { it.senderUid != uid && (uid !in it.deliveredToUids || !it.deliveredAtMillis.containsKey(uid)) }
+            pending.forEach { msg ->
+                markDelivered(convId, msg)
+            }
+        }
+    }
+
+    suspend fun markRead(convId: String, msg: ChatMessage, sendReadReceipt: Boolean = true): Result<Unit> {
+        val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+        if (uid == msg.senderUid) return Result.success(Unit)
+        val now = System.currentTimeMillis()
+        val needsDelivered = uid !in msg.deliveredToUids || !msg.deliveredAtMillis.containsKey(uid)
+        val needsRead = sendReadReceipt && (uid !in msg.readByUids || !msg.readAtMillis.containsKey(uid))
+        if (!needsDelivered && !needsRead) return Result.success(Unit)
+
+        val updates = mutableMapOf<String, Any>()
+        if (needsDelivered) {
+            updates["deliveredToUids"] = FieldValue.arrayUnion(uid)
+            updates["deliveredAtMillis.$uid"] = msg.deliveredAtMillis[uid] ?: now
+        }
+        if (needsRead) {
+            updates["readByUids"] = FieldValue.arrayUnion(uid)
+            updates["readAtMillis.$uid"] = msg.readAtMillis[uid] ?: now
+        }
+        return updateMessageFields(convId, msg.id, updates)
+    }
+
+    suspend fun updateGroupPhoto(convId: String, photoBase64: String): Result<Unit> =
+        updateConversationFields(convId, mapOf("photoBase64" to photoBase64.take(200_000)))
 
     suspend fun markViewOnceOpened(convId: String, msg: ChatMessage): Result<Unit> {
         val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }

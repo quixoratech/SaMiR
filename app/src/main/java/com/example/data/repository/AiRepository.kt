@@ -95,19 +95,47 @@ class AiRepository {
         }
     }
 
-    suspend fun generateSmartReplies(recentContext: String): Result<List<String>> {
+    suspend fun generateSmartReplies(
+        lastReceivedMessage: String,
+        lastSenderName: String,
+        recentContext: String = ""
+    ): Result<List<String>> {
         return try {
-            val response = withTimeout(45_000L) {
-                smartReplyModel.generateContent(
-                    "Generate 3 short, natural replies (max 6 words each) for the last message in this chat:\n$recentContext"
-                )
+            val prompt = buildString {
+                appendLine("Analyze the LAST RECEIVED message below and suggest exactly 3 contextually relevant, natural one-tap reply options.")
+                appendLine("Rules:")
+                appendLine("- Each reply must be concise (2 to 6 words) and ready to send immediately.")
+                appendLine("- Cover diverse helpful intents (for example: direct answer/confirmation, follow-up question, or friendly acknowledgement) tailored specifically to the last received message.")
+                if (recentContext.isNotBlank()) {
+                    appendLine()
+                    appendLine("Recent conversation context:")
+                    appendLine(recentContext)
+                }
+                appendLine()
+                appendLine("LAST RECEIVED MESSAGE from $lastSenderName:")
+                appendLine(lastReceivedMessage)
             }
-            val json = JSONObject(response.text ?: "{}")
+            val response = withTimeout(45_000L) {
+                smartReplyModel.generateContent(prompt)
+            }
+            val rawJson = response.text
+                ?: return Result.failure(IllegalStateException("Gemini returned an empty smart reply response."))
+            val json = JSONObject(rawJson)
             val arr = json.optJSONArray("replies")
             val list = if (arr != null) {
-                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+                (0 until arr.length())
+                    .mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
+                    .distinct()
+                    .take(3)
             } else emptyList()
-            Result.success(list)
+            if (list.isEmpty()) {
+                Result.failure(IllegalStateException("No smart replies generated."))
+            } else {
+                Result.success(list)
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Smart replies timed out", e)
+            Result.failure(Exception("Smart reply generation timed out. Tap to retry."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -53,6 +53,7 @@ import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.CoralRed
 import com.example.ui.theme.ThemeMode
 import com.example.viewmodel.SettingsViewModel
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -226,7 +227,7 @@ fun SettingsScreen(
                             onValueChange = { viewModel.setBubbleCorner(it.toInt()) },
                             valueRange = 8f..28f
                         )
-                        Text("Typography Scale (${String.format("%.1fx", prefs.fontScale)})", style = MaterialTheme.typography.bodySmall)
+                        Text("Typography Scale (${String.format(Locale.US, "%.1fx", prefs.fontScale)})", style = MaterialTheme.typography.bodySmall)
                         Slider(
                             value = prefs.fontScale,
                             onValueChange = { viewModel.setFontScale(it) },

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Forum
@@ -29,6 +28,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -44,8 +44,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -54,16 +57,17 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.core.AppVisibilityTracker
 import com.example.core.NotificationHelper
 import com.example.data.local.AppPreferences
 import com.example.data.local.SettingsDataStore
+import com.example.data.model.CallSession
 import com.example.data.repository.AiRepository
 import com.example.data.repository.AuthRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.StatusRepository
 import com.example.data.repository.authStateFlow
-import com.example.ui.screens.ActiveCallScreen
 import com.example.ui.screens.AiAssistantScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallsScreen
@@ -75,6 +79,7 @@ import com.example.ui.screens.GroupChannelInfoScreen
 import com.example.ui.screens.LockScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StoriesScreen
+import com.example.ui.screens.VideoCallScreen
 import com.example.viewmodel.AiAssistantViewModel
 import com.example.viewmodel.CallViewModel
 import com.example.viewmodel.ConversationViewModel
@@ -84,6 +89,9 @@ import com.example.viewmodel.StoriesViewModel
 import com.example.viewmodel.UiState
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import androidx.compose.material3.SnackbarResult
 
 private data class NavTab(
     val route: Any,
@@ -98,6 +106,11 @@ fun SaMiRApp(
     settingsDataStore: SettingsDataStore,
     sharedTextFromIntent: String?,
     onConsumeSharedText: () -> Unit,
+    pendingCallIdFromIntent: String? = null,
+    pendingAnswerCallFromIntent: Boolean = false,
+    onConsumeCallIntent: () -> Unit = {},
+    pendingConvIdFromIntent: String? = null,
+    onConsumeConvIntent: () -> Unit = {},
     isInPipMode: Boolean
 ) {
     val context = LocalContext.current.applicationContext
@@ -122,6 +135,11 @@ fun SaMiRApp(
             appPreferences = appPreferences,
             sharedTextFromIntent = sharedTextFromIntent,
             onConsumeSharedText = onConsumeSharedText,
+            pendingCallIdFromIntent = pendingCallIdFromIntent,
+            pendingAnswerCallFromIntent = pendingAnswerCallFromIntent,
+            onConsumeCallIntent = onConsumeCallIntent,
+            pendingConvIdFromIntent = pendingConvIdFromIntent,
+            onConsumeConvIntent = onConsumeConvIntent,
             isInPipMode = isInPipMode
         )
     }
@@ -135,6 +153,11 @@ private fun AuthenticatedShell(
     appPreferences: AppPreferences,
     sharedTextFromIntent: String?,
     onConsumeSharedText: () -> Unit,
+    pendingCallIdFromIntent: String?,
+    pendingAnswerCallFromIntent: Boolean,
+    onConsumeCallIntent: () -> Unit,
+    pendingConvIdFromIntent: String?,
+    onConsumeConvIntent: () -> Unit,
     isInPipMode: Boolean
 ) {
     val context = LocalContext.current
@@ -150,7 +173,7 @@ private fun AuthenticatedShell(
     )
     val storiesVm: StoriesViewModel = viewModel(
         key = "stories_$uid",
-        factory = simpleFactory { StoriesViewModel(statusRepo, uid, appContext) }
+        factory = simpleFactory { StoriesViewModel(statusRepo, chatRepo, uid, appContext) }
     )
     val callVm: CallViewModel = viewModel(
         key = "calls_$uid",
@@ -191,10 +214,40 @@ private fun AuthenticatedShell(
     val scope = rememberCoroutineScope()
     val credentialManager = remember { CredentialManager.create(context) }
 
+    var pendingAutoAcceptSession by remember { mutableStateOf<CallSession?>(null) }
+    val answerCallPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val session = pendingAutoAcceptSession
+        pendingAutoAcceptSession = null
+        if (session != null && grants[Manifest.permission.RECORD_AUDIO] == true) {
+            callVm.acceptIncomingCall(session)
+        }
+    }
+
     // Request POST_NOTIFICATIONS permission on Android 13+
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* optional notification permission handled gracefully */ }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(uid, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    scope.launch { authRepo.updateOnlinePresence(uid, true) }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    scope.launch(NonCancellable) { authRepo.updateOnlinePresence(uid, false) }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(Unit) {
         NotificationHelper.ensureChannels(appContext)
@@ -218,20 +271,39 @@ private fun AuthenticatedShell(
         }
     }
 
-    // Watch incoming ringing WebRTC calls
+    // Watch incoming ringing WebRTC calls in foreground
     val incomingRinging = remember(callsHistory, uid) {
         callsHistory.firstOrNull { it.status == "ringing" && it.callerUid != uid }
     }
     LaunchedEffect(incomingRinging?.id) {
         if (incomingRinging != null) {
             callVm.showIncomingCall(incomingRinging)
-            NotificationHelper.showIncomingCallNotification(
-                context = appContext,
-                callerName = incomingRinging.callerName,
-                callType = incomingRinging.callType,
-                isDndEnabled = appPreferences.dndEnabled
-            )
         }
+    }
+
+    // Handle notification Answer or Open Incoming Call Screen intent
+    var intentResolvedSession by remember { mutableStateOf<CallSession?>(null) }
+    LaunchedEffect(pendingCallIdFromIntent, pendingAnswerCallFromIntent) {
+        val callId = pendingCallIdFromIntent ?: return@LaunchedEffect
+        val session = callsHistory.firstOrNull { it.id == callId } ?: callRepo.getCallById(callId)
+        if (session != null && session.status == "ringing") {
+            intentResolvedSession = session
+            callVm.showIncomingCall(session)
+            if (pendingAnswerCallFromIntent) {
+                val isVideo = session.callType.contains("video", ignoreCase = true)
+                val hasAudio = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                val hasCam = !isVideo || ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                if (hasAudio && hasCam) {
+                    callVm.acceptIncomingCall(session)
+                } else {
+                    pendingAutoAcceptSession = session
+                    val perms = if (isVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                    else arrayOf(Manifest.permission.RECORD_AUDIO)
+                    answerCallPermLauncher.launch(perms)
+                }
+            }
+        }
+        onConsumeCallIntent()
     }
 
     // Share Sheet banner hint
@@ -266,9 +338,11 @@ private fun AuthenticatedShell(
     }
 
     val allConversations = (conversationsState as? UiState.Success)?.data.orEmpty()
+    val allStatuses = (statusesState as? UiState.Success)?.data.orEmpty()
     val lockedChatIds = privateVault?.lockedChatIds.orEmpty()
 
     fun openChatSafely(convId: String, onDirectWideSelect: ((String) -> Unit)? = null) {
+        NotificationHelper.cancelMessageNotification(appContext, convId)
         if (convId in lockedChatIds) {
             pendingLockedConvId = convId
         } else if (onDirectWideSelect != null) {
@@ -278,10 +352,16 @@ private fun AuthenticatedShell(
         }
     }
 
+    LaunchedEffect(pendingConvIdFromIntent) {
+        val convId = pendingConvIdFromIntent ?: return@LaunchedEffect
+        openChatSafely(convId)
+        onConsumeConvIntent()
+    }
+
     val tabs = remember {
         listOf(
             NavTab(ChatsHomeRoute, "Chats", Icons.Default.Forum, "tab_chats"),
-            NavTab(StoriesRoute, "Stories", Icons.Default.RadioButtonChecked, "tab_stories"),
+            NavTab(StoriesRoute, "Status", Icons.Default.RadioButtonChecked, "tab_stories"),
             NavTab(CallsRoute, "Calls", Icons.Default.Call, "tab_calls"),
             NavTab(ExploreRoute, "Contacts", Icons.Default.Explore, "tab_explore"),
             NavTab(SettingsRoute, "Settings", Icons.Default.Settings, "tab_settings")
@@ -387,8 +467,8 @@ private fun AuthenticatedShell(
                                     },
                                     onOpenGlobalSearch = { navController.navigate(GlobalSearchRoute) },
                                     onOpenAiAssistant = { navController.navigate(AiAssistantRoute) },
-                                    onCreateGroupOrChannel = { type, vis, title, desc, members ->
-                                        mainVm.createGroupOrChannel(type, vis, title, desc, members) { cid ->
+                                    onCreateGroupOrChannel = { type, vis, title, desc, members, photoUri ->
+                                        mainVm.createGroupOrChannel(type, vis, title, desc, members, photoUri) { cid ->
                                             wideSelectedConvId = cid
                                         }
                                     },
@@ -396,12 +476,41 @@ private fun AuthenticatedShell(
                                         mainVm.joinByInviteCode(code) { wideSelectedConvId = it }
                                     },
                                     onToggleChatFlag = mainVm::toggleChatFlag,
+                                    onSwipeArchiveChat = { conv, archive ->
+                                        mainVm.toggleChatFlag("archivedChatIds", conv.id, !archive)
+                                        scope.launch {
+                                            val res = snackbarHostState.showSnackbar(
+                                                message = if (archive) "Archived '${conv.title}'" else "Restored '${conv.title}'",
+                                                actionLabel = "Undo"
+                                            )
+                                            if (res == SnackbarResult.ActionPerformed) {
+                                                mainVm.toggleChatFlag("archivedChatIds", conv.id, archive)
+                                            }
+                                        }
+                                    },
                                     onOpenContactsTab = { navController.navigate(ExploreRoute) },
+                                    statuses = allStatuses,
+                                    onOpenStoriesTab = {
+                                        navController.navigate(StoriesRoute) {
+                                            popUpTo(ChatsHomeRoute) { saveState = true }
+                                            launchSingleTop = true
+                                            restoreState = true
+                                        }
+                                    },
                                     modifier = Modifier.weight(0.42f)
                                 )
                                 Box(modifier = Modifier.weight(0.58f).fillMaxHeight()) {
                                     val activeCid = wideSelectedConvId ?: allConversations.firstOrNull()?.id
                                     if (activeCid != null) {
+                                        DisposableEffect(activeCid) {
+                                            AppVisibilityTracker.activeConversationId = activeCid
+                                            NotificationHelper.cancelMessageNotification(appContext, activeCid)
+                                            onDispose {
+                                                if (AppVisibilityTracker.activeConversationId == activeCid) {
+                                                    AppVisibilityTracker.activeConversationId = null
+                                                }
+                                            }
+                                        }
                                         val convVm: ConversationViewModel = viewModel(
                                             key = "conv_${uid}_$activeCid",
                                             factory = simpleFactory {
@@ -451,8 +560,8 @@ private fun AuthenticatedShell(
                                 onOpenConversation = { cid -> openChatSafely(cid) },
                                 onOpenGlobalSearch = { navController.navigate(GlobalSearchRoute) },
                                 onOpenAiAssistant = { navController.navigate(AiAssistantRoute) },
-                                onCreateGroupOrChannel = { type, vis, title, desc, members ->
-                                    mainVm.createGroupOrChannel(type, vis, title, desc, members) { cid ->
+                                onCreateGroupOrChannel = { type, vis, title, desc, members, photoUri ->
+                                    mainVm.createGroupOrChannel(type, vis, title, desc, members, photoUri) { cid ->
                                         navController.navigate(ConversationRoute(cid))
                                     }
                                 },
@@ -462,7 +571,27 @@ private fun AuthenticatedShell(
                                     }
                                 },
                                 onToggleChatFlag = mainVm::toggleChatFlag,
-                                onOpenContactsTab = { navController.navigate(ExploreRoute) }
+                                onSwipeArchiveChat = { conv, archive ->
+                                    mainVm.toggleChatFlag("archivedChatIds", conv.id, !archive)
+                                    scope.launch {
+                                        val res = snackbarHostState.showSnackbar(
+                                            message = if (archive) "Archived '${conv.title}'" else "Restored '${conv.title}'",
+                                            actionLabel = "Undo"
+                                        )
+                                        if (res == SnackbarResult.ActionPerformed) {
+                                            mainVm.toggleChatFlag("archivedChatIds", conv.id, archive)
+                                        }
+                                    }
+                                },
+                                onOpenContactsTab = { navController.navigate(ExploreRoute) },
+                                statuses = allStatuses,
+                                onOpenStoriesTab = {
+                                    navController.navigate(StoriesRoute) {
+                                        popUpTo(ChatsHomeRoute) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                }
                             )
                         }
                     }
@@ -494,9 +623,24 @@ private fun AuthenticatedShell(
                                     audienceUids = aud
                                 )
                             },
+                            onPublishVoice = { b64, dur, caption, priv, aud ->
+                                storiesVm.publishVoiceStatus(
+                                    authorName = publicProfile?.displayName ?: "SaMiR User",
+                                    avatarColor = publicProfile?.avatarColor ?: 0L,
+                                    base64Audio = b64,
+                                    durationSec = dur,
+                                    caption = caption,
+                                    privacyMode = priv,
+                                    audienceUids = aud
+                                )
+                            },
                             onMarkViewed = storiesVm::markViewed,
                             onReact = storiesVm::react,
-                            onArchive = storiesVm::archiveStatus
+                            onArchive = storiesVm::archiveStatus,
+                            onDelete = storiesVm::deleteStatus,
+                            onReplyToStatus = { st, reply ->
+                                storiesVm.replyToStatus(st, reply, publicProfile?.displayName ?: "SaMiR User")
+                            }
                         )
                     }
 
@@ -554,6 +698,15 @@ private fun AuthenticatedShell(
 
                     composable<ConversationRoute> { entry ->
                         val route = entry.toRoute<ConversationRoute>()
+                        DisposableEffect(route.convId) {
+                            AppVisibilityTracker.activeConversationId = route.convId
+                            NotificationHelper.cancelMessageNotification(appContext, route.convId)
+                            onDispose {
+                                if (AppVisibilityTracker.activeConversationId == route.convId) {
+                                    AppVisibilityTracker.activeConversationId = null
+                                }
+                            }
+                        }
                         val convVm: ConversationViewModel = viewModel(
                             key = "conv_${uid}_${route.convId}",
                             factory = simpleFactory {
@@ -629,10 +782,9 @@ private fun AuthenticatedShell(
         }
 
         if (activeCall != null) {
-            ActiveCallScreen(
-                callState = activeCall!!,
-                incomingSession = incomingRinging,
+            VideoCallScreen(
                 callViewModel = callVm,
+                incomingSession = incomingRinging ?: intentResolvedSession,
                 isInPipMode = isInPipMode
             )
         }

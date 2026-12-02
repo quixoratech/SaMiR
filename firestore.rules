@@ -40,6 +40,7 @@ service cloud.firestore {
              (!('photoBase64' in data) || (data.photoBase64 is string && data.photoBase64.size() <= 200000)) &&
              (!('publicKey' in data) || (data.publicKey is string && data.publicKey.size() <= 512)) &&
              (!('online' in data) || data.online is bool) &&
+             (!('lastSeenAtMillis' in data) || data.lastSeenAtMillis is int) &&
              (!('lastSeenPrivacy' in data) || isPrivacyLevel(data.lastSeenPrivacy)) &&
              (!('onlinePrivacy' in data) || isPrivacyLevel(data.onlinePrivacy)) &&
              (!('photoPrivacy' in data) || isPrivacyLevel(data.photoPrivacy)) &&
@@ -110,6 +111,7 @@ service cloud.firestore {
              (!('rulesText' in data) || (data.rulesText is string && data.rulesText.size() <= 1000)) &&
              (!('inviteCode' in data) || (data.inviteCode is string && data.inviteCode.size() <= 64)) &&
              (!('avatarColor' in data) || data.avatarColor is int) &&
+             (!('photoBase64' in data) || (data.photoBase64 is string && data.photoBase64.size() <= 200000)) &&
              data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
              isBoundedStringList(data.adminUids, 20) &&
              isBoundedStringList(data.memberUids, 50) &&
@@ -162,10 +164,13 @@ service cloud.firestore {
              (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
              (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 200)) &&
              (!('forwardedFrom' in data) || (data.forwardedFrom is string && data.forwardedFrom.size() <= 80)) &&
+             (!('forwardedOriginalTimestampMillis' in data) || data.forwardedOriginalTimestampMillis is int) &&
              (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50)) &&
              (!('starredByUids' in data) || isBoundedStringList(data.starredByUids, 50)) &&
              (!('readByUids' in data) || isBoundedStringList(data.readByUids, 50)) &&
              (!('deliveredToUids' in data) || isBoundedStringList(data.deliveredToUids, 50)) &&
+             (!('readAtMillis' in data) || (data.readAtMillis is map && data.readAtMillis.size() <= 50)) &&
+             (!('deliveredAtMillis' in data) || (data.deliveredAtMillis is map && data.deliveredAtMillis.size() <= 50)) &&
              (!('pollQuestion' in data) || (data.pollQuestion is string && data.pollQuestion.size() <= 300)) &&
              (!('pollOptions' in data) || isBoundedStringList(data.pollOptions, 10)) &&
              (!('pollVotes' in data) || (data.pollVotes is map && data.pollVotes.size() <= 50)) &&
@@ -176,6 +181,7 @@ service cloud.firestore {
              (!('mediaSizeBytes' in data) || data.mediaSizeBytes is int) &&
              (!('mediaDurationSec' in data) || data.mediaDurationSec is int) &&
              (!('mediaInlineBase64' in data) || (data.mediaInlineBase64 is string && data.mediaInlineBase64.size() <= 600000)) &&
+             (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2048)) &&
              (!('hasChunkedMedia' in data) || data.hasChunkedMedia is bool) &&
              (!('viewOnce' in data) || data.viewOnce is bool) &&
              (!('viewedByUids' in data) || isBoundedStringList(data.viewedByUids, 50)) &&
@@ -265,14 +271,14 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidId(userId) &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'username', 'displayName', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'username', 'displayName', 'bio', 'avatarColor', 'photoBase64', 'publicKey', 'online', 'lastSeenPrivacy', 'onlinePrivacy', 'photoPrivacy', 'aboutPrivacy', 'readReceiptsEnabled', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'displayName', 'bio', 'avatarColor', 'photoBase64', 'publicKey', 'online', 'lastSeenAtMillis', 'lastSeenPrivacy', 'onlinePrivacy', 'photoPrivacy', 'aboutPrivacy', 'readReceiptsEnabled', 'createdAt', 'updatedAt']) &&
                        isValidUserPublic(incoming());
 
       allow update: if isOwner(userId) && isValidId(userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        isValidUserPublic(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarColor', 'photoBase64', 'publicKey', 'online', 'lastSeenPrivacy', 'onlinePrivacy', 'photoPrivacy', 'aboutPrivacy', 'readReceiptsEnabled', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarColor', 'photoBase64', 'publicKey', 'online', 'lastSeenAtMillis', 'lastSeenPrivacy', 'onlinePrivacy', 'photoPrivacy', 'aboutPrivacy', 'readReceiptsEnabled', 'updatedAt']);
 
       allow delete: if isOwner(userId) && isValidId(userId);
     }
@@ -379,7 +385,7 @@ service cloud.firestore {
                        request.auth.uid in incoming().adminUids &&
                        request.auth.uid in incoming().memberUids &&
                        incoming().keys().hasAll(['type', 'visibility', 'title', 'ownerUid', 'adminUids', 'memberUids', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['type', 'visibility', 'title', 'description', 'rulesText', 'inviteCode', 'avatarColor', 'ownerUid', 'adminUids', 'memberUids', 'typingUids', 'pinnedMessageId', 'pinnedMessagePreview', 'disappearingSeconds', 'announcementOnly', 'slowModeSeconds', 'allowMemberMedia', 'allowMemberPolls', 'discussionConvId', 'lastMessagePreview', 'lastMessageSenderUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['type', 'visibility', 'title', 'description', 'rulesText', 'inviteCode', 'avatarColor', 'photoBase64', 'ownerUid', 'adminUids', 'memberUids', 'typingUids', 'pinnedMessageId', 'pinnedMessagePreview', 'disappearingSeconds', 'announcementOnly', 'slowModeSeconds', 'allowMemberMedia', 'allowMemberPolls', 'discussionConvId', 'lastMessagePreview', 'lastMessageSenderUid', 'createdAt', 'updatedAt']) &&
                        isValidConversation(incoming());
 
       allow update: if isSignedIn() && isValidId(convId) &&
@@ -389,7 +395,7 @@ service cloud.firestore {
                        isValidConversation(incoming()) && (
                          // Action 1: Admin or Owner updates settings, membership, pins, metadata
                          (request.auth.uid in existing().adminUids &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['visibility', 'title', 'description', 'rulesText', 'inviteCode', 'avatarColor', 'adminUids', 'memberUids', 'typingUids', 'pinnedMessageId', 'pinnedMessagePreview', 'disappearingSeconds', 'announcementOnly', 'slowModeSeconds', 'allowMemberMedia', 'allowMemberPolls', 'discussionConvId', 'lastMessagePreview', 'lastMessageSenderUid', 'updatedAt'])) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['visibility', 'title', 'description', 'rulesText', 'inviteCode', 'avatarColor', 'photoBase64', 'adminUids', 'memberUids', 'typingUids', 'pinnedMessageId', 'pinnedMessagePreview', 'disappearingSeconds', 'announcementOnly', 'slowModeSeconds', 'allowMemberMedia', 'allowMemberPolls', 'discussionConvId', 'lastMessagePreview', 'lastMessageSenderUid', 'updatedAt'])) ||
                          // Action 2: Member updates typing indicator, pin, or last message preview
                          (request.auth.uid in existing().memberUids &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['typingUids', 'pinnedMessageId', 'pinnedMessagePreview', 'lastMessagePreview', 'lastMessageSenderUid', 'updatedAt'])) ||
@@ -441,7 +447,7 @@ service cloud.firestore {
                          incoming().senderUid == request.auth.uid &&
                          request.auth.uid in incoming().memberUids &&
                          incoming().keys().hasAll(['convId', 'senderUid', 'senderName', 'memberUids', 'type', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['convId', 'senderUid', 'senderName', 'memberUids', 'type', 'text', 'ciphertext', 'iv', 'encrypted', 'replyToId', 'replyToPreview', 'forwardedFrom', 'reactions', 'starredByUids', 'readByUids', 'deliveredToUids', 'pollQuestion', 'pollOptions', 'pollVotes', 'pollQuiz', 'pollCorrectIndex', 'mediaName', 'mediaMimeType', 'mediaSizeBytes', 'mediaDurationSec', 'mediaInlineBase64', 'hasChunkedMedia', 'viewOnce', 'viewedByUids', 'silent', 'scheduledForMillis', 'expiresAtMillis', 'edited', 'deleted', 'viewCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['convId', 'senderUid', 'senderName', 'memberUids', 'type', 'text', 'ciphertext', 'iv', 'encrypted', 'replyToId', 'replyToPreview', 'forwardedFrom', 'forwardedOriginalTimestampMillis', 'reactions', 'starredByUids', 'readByUids', 'deliveredToUids', 'readAtMillis', 'deliveredAtMillis', 'pollQuestion', 'pollOptions', 'pollVotes', 'pollQuiz', 'pollCorrectIndex', 'mediaName', 'mediaMimeType', 'mediaSizeBytes', 'mediaDurationSec', 'mediaInlineBase64', 'mediaUrl', 'hasChunkedMedia', 'viewOnce', 'viewedByUids', 'silent', 'scheduledForMillis', 'expiresAtMillis', 'edited', 'deleted', 'viewCount', 'createdAt', 'updatedAt']) &&
                          isValidChatMessage(incoming(), convId);
 
         allow update: if isSignedIn() && isValidId(msgId) &&
@@ -452,9 +458,9 @@ service cloud.firestore {
                          isValidChatMessage(incoming(), convId) && (
                            // Sender edits/deletes own message
                            (existing().senderUid == request.auth.uid &&
-                             incoming().diff(existing()).affectedKeys().hasOnly(['text', 'ciphertext', 'iv', 'edited', 'deleted', 'reactions', 'starredByUids', 'readByUids', 'deliveredToUids', 'pollVotes', 'viewedByUids', 'viewCount', 'updatedAt'])) ||
+                             incoming().diff(existing()).affectedKeys().hasOnly(['text', 'ciphertext', 'iv', 'edited', 'deleted', 'reactions', 'starredByUids', 'readByUids', 'deliveredToUids', 'readAtMillis', 'deliveredAtMillis', 'pollVotes', 'viewedByUids', 'viewCount', 'updatedAt'])) ||
                            // Member reacts, stars, marks read/delivered, votes poll, marks viewOnce, increments views
-                           (incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'starredByUids', 'readByUids', 'deliveredToUids', 'pollVotes', 'viewedByUids', 'viewCount', 'updatedAt']))
+                           (incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'starredByUids', 'readByUids', 'deliveredToUids', 'readAtMillis', 'deliveredAtMillis', 'pollVotes', 'viewedByUids', 'viewCount', 'updatedAt']))
                          );
 
         allow delete: if isSignedIn() && isValidId(msgId) && existing().senderUid == request.auth.uid;

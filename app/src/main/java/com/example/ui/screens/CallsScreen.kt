@@ -123,14 +123,14 @@ fun CallsScreen(
                                         Button(
                                             onClick = {
                                                 val peers = grp.memberUids.filter { it != currentUserId }
-                                                launchWithPermissions(peers, grp.title, "group_audio")
+                                                launchWithPermissions(peers, grp.title, "groupAudio")
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) { Text("Voice") }
                                         Button(
                                             onClick = {
                                                 val peers = grp.memberUids.filter { it != currentUserId }
-                                                launchWithPermissions(peers, grp.title, "group_video")
+                                                launchWithPermissions(peers, grp.title, "groupVideo")
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) { Text("Video") }

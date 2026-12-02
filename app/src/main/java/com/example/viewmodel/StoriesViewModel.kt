@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.MediaCompression
 import com.example.data.model.StatusStory
+import com.example.data.repository.ChatRepository
 import com.example.data.repository.StatusRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,7 @@ import kotlin.coroutines.cancellation.CancellationException
 
 class StoriesViewModel(
     private val statusRepo: StatusRepository,
+    private val chatRepo: ChatRepository,
     private val currentUserId: String,
     private val appContext: Context
 ) : ViewModel() {
@@ -66,8 +68,8 @@ class StoriesViewModel(
                 mimeType = null,
                 privacyMode = privacyMode,
                 audienceUids = audienceUids
-            ).onSuccess { _message.value = "Story published for 24h" }
-                .onFailure { _message.value = it.localizedMessage ?: "Failed to post story" }
+            ).onSuccess { _message.value = "Status published for 24h" }
+                .onFailure { _message.value = it.localizedMessage ?: "Failed to post status" }
         }
     }
 
@@ -96,8 +98,35 @@ class StoriesViewModel(
                 mimeType = payload.mimeType,
                 privacyMode = privacyMode,
                 audienceUids = audienceUids
-            ).onSuccess { _message.value = "Photo story published!" }
-                .onFailure { _message.value = it.localizedMessage ?: "Failed to post photo story" }
+            ).onSuccess { _message.value = "Photo status published!" }
+                .onFailure { _message.value = it.localizedMessage ?: "Failed to post photo status" }
+        }
+    }
+
+    fun publishVoiceStatus(
+        authorName: String,
+        avatarColor: Long,
+        base64Audio: String,
+        durationSec: Int,
+        caption: String,
+        privacyMode: String,
+        audienceUids: List<String>
+    ) {
+        if (base64Audio.isBlank()) return
+        viewModelScope.launch {
+            statusRepo.publishStatus(
+                authorName = authorName,
+                avatarColor = avatarColor,
+                type = "voice",
+                textContent = "Voice note • ${durationSec}s",
+                caption = caption.ifBlank { null },
+                bgColorHex = "#064E3B",
+                mediaBase64 = base64Audio,
+                mimeType = "audio/mp4",
+                privacyMode = privacyMode,
+                audienceUids = audienceUids
+            ).onSuccess { _message.value = "Voice status published!" }
+                .onFailure { _message.value = it.localizedMessage ?: "Failed to post voice status" }
         }
     }
 
@@ -106,10 +135,33 @@ class StoriesViewModel(
     }
 
     fun react(status: StatusStory, emoji: String) {
-        viewModelScope.launch { statusRepo.reactToStatus(status, emoji) }
+        viewModelScope.launch {
+            statusRepo.reactToStatus(status, emoji)
+                .onSuccess { _message.value = "Reacted $emoji" }
+        }
     }
 
     fun archiveStatus(statusId: String, archive: Boolean) {
-        viewModelScope.launch { statusRepo.archiveStatus(statusId, archive) }
+        viewModelScope.launch {
+            statusRepo.archiveStatus(statusId, archive)
+                .onSuccess { _message.value = if (archive) "Status archived" else "Status restored" }
+        }
+    }
+
+    fun deleteStatus(statusId: String) {
+        viewModelScope.launch {
+            statusRepo.deleteStatus(statusId)
+                .onSuccess { _message.value = "Status deleted" }
+                .onFailure { _message.value = it.localizedMessage ?: "Unable to delete status" }
+        }
+    }
+
+    fun replyToStatus(status: StatusStory, replyText: String, myName: String) {
+        if (replyText.isBlank()) return
+        viewModelScope.launch {
+            statusRepo.sendReplyToStatus(status, replyText, myName, chatRepo)
+                .onSuccess { _message.value = "Reply sent to ${status.authorName}" }
+                .onFailure { _message.value = it.localizedMessage ?: "Failed to send status reply" }
+        }
     }
 }

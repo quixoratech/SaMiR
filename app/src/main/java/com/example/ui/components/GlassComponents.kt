@@ -6,6 +6,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -49,9 +55,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.example.core.MediaCompression
 import com.example.core.QrCodeUtils
 import com.example.ui.theme.AvatarPalette
+import com.example.ui.theme.CoralRed
+import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.LocalSaMiRThemeExtras
+import kotlin.math.abs
+
+enum class StatusRingState {
+    NONE,
+    UNSEEN,
+    SEEN,
+    MINE
+}
 
 @Composable
 fun GlassCard(
@@ -79,35 +96,83 @@ fun SaMiRAvatar(
     colorIndex: Long = 0L,
     size: Dp = 48.dp,
     online: Boolean = false,
-    ringGradient: Boolean = false
+    ringGradient: Boolean = false,
+    statusRingState: StatusRingState = StatusRingState.NONE,
+    statusRingSegments: Int = 1,
+    photoBase64: String? = null
 ) {
+    val effectiveRing = if (statusRingState != StatusRingState.NONE) {
+        statusRingState
+    } else if (ringGradient) {
+        StatusRingState.UNSEEN
+    } else {
+        StatusRingState.NONE
+    }
+
     val baseColor = AvatarPalette[(colorIndex.toInt().coerceAtLeast(0)) % AvatarPalette.size]
     val initials = name.trim().split(" ").filter { it.isNotBlank() }
         .take(2)
         .joinToString("") { it.first().uppercaseChar().toString() }
         .ifBlank { "S" }
+    val avatarBitmap = remember(photoBase64) {
+        photoBase64?.takeIf { it.isNotBlank() }?.let { MediaCompression.decodeBitmapFromBase64(it)?.asImageBitmap() }
+    }
 
     val extras = LocalSaMiRThemeExtras.current
     Box(
         modifier = Modifier.size(size),
         contentAlignment = Alignment.Center
     ) {
-        val outerMod = if (ringGradient) {
-            Modifier
-                .fillMaxSize()
-                .border(
-                    width = 2.5.dp,
-                    brush = Brush.linearGradient(
-                        listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary)
-                    ),
-                    shape = CircleShape
-                )
-                .padding(3.dp)
-        } else {
-            Modifier.fillMaxSize()
+        if (effectiveRing != StatusRingState.NONE) {
+            val segments = statusRingSegments.coerceIn(1, 12)
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val strokePx = 2.6.dp.toPx()
+                val inset = strokePx / 2f
+                val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
+                val topLeft = Offset(inset, inset)
+                val ringBrush = when (effectiveRing) {
+                    StatusRingState.UNSEEN, StatusRingState.MINE -> Brush.linearGradient(
+                        listOf(CoralRed, Color(0xFFFB7185))
+                    )
+                    StatusRingState.SEEN -> Brush.linearGradient(
+                        listOf(Color(0xFF64748B), Color(0xFF475569))
+                    )
+                    StatusRingState.NONE -> Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+                }
+                if (segments == 1) {
+                    drawArc(
+                        brush = ringBrush,
+                        startAngle = -90f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                    )
+                } else {
+                    val gapDeg = 10f
+                    val sweepPerSeg = (360f - gapDeg * segments) / segments
+                    for (i in 0 until segments) {
+                        val start = -90f + i * (sweepPerSeg + gapDeg)
+                        drawArc(
+                            brush = ringBrush,
+                            startAngle = start,
+                            sweepAngle = sweepPerSeg,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                    }
+                }
+            }
         }
+
+        val innerPadding = if (effectiveRing != StatusRingState.NONE) 4.5.dp else 0.dp
         Box(
-            modifier = outerMod
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
                 .clip(CircleShape)
                 .background(
                     Brush.linearGradient(
@@ -116,12 +181,21 @@ fun SaMiRAvatar(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = initials,
-                style = if (size >= 52.dp) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
-                color = Color.White,
-                fontWeight = FontWeight.Bold
-            )
+            if (avatarBitmap != null) {
+                Image(
+                    bitmap = avatarBitmap,
+                    contentDescription = "$name profile photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(
+                    text = initials,
+                    style = if (size >= 52.dp) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
         if (online) {
             Box(
@@ -142,20 +216,99 @@ fun SaMiRAvatar(
 fun AudioWaveformBar(
     isPlaying: Boolean,
     accentColor: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    amplitudes: List<Float> = emptyList(),
+    progress: Float = 0f,
+    liveAmplitude: Float = 0f,
+    onSeek: ((Float) -> Unit)? = null
 ) {
-    val heights = remember { listOf(0.35f, 0.7f, 0.5f, 0.95f, 0.6f, 0.85f, 0.4f, 0.75f, 0.9f, 0.5f, 0.65f, 0.35f, 0.8f, 0.55f) }
-    Canvas(modifier = modifier.height(26.dp)) {
-        val count = heights.size
+    val defaultHeights = remember {
+        listOf(
+            0.32f, 0.54f, 0.44f, 0.78f, 0.62f, 0.90f, 0.48f, 0.72f,
+            0.85f, 0.56f, 0.68f, 0.36f, 0.80f, 0.52f, 0.66f, 0.88f,
+            0.46f, 0.74f, 0.60f, 0.92f, 0.50f, 0.70f, 0.40f, 0.64f,
+            0.82f, 0.58f, 0.76f, 0.42f, 0.68f, 0.50f, 0.62f, 0.36f
+        )
+    }
+    val bars = amplitudes.ifEmpty { defaultHeights }
+    val seekModifier = if (onSeek != null) {
+        modifier
+            .height(30.dp)
+            .pointerInput(onSeek) {
+                detectTapGestures { offset ->
+                    val fraction = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSeek(fraction)
+                }
+            }
+    } else {
+        modifier.height(30.dp)
+    }
+
+    Canvas(modifier = seekModifier) {
+        val count = bars.size.coerceAtLeast(1)
         val step = size.width / count
-        val barWidth = (step * 0.58f).coerceAtLeast(3f)
-        heights.forEachIndexed { idx, ratio ->
-            val barH = size.height * ratio
+        val barWidth = (step * 0.56f).coerceIn(2.5f, 7f)
+        val clampedProgress = progress.coerceIn(0f, 1f)
+
+        bars.forEachIndexed { idx, baseRatio ->
+            val barPos = if (count <= 1) 0f else idx.toFloat() / (count - 1).toFloat()
+            val distanceToHead = abs(barPos - clampedProgress)
+            val isPlayed = isPlaying && barPos <= clampedProgress
+            val isNearPlayhead = isPlaying && distanceToHead < 0.08f
+
+            // Boost amplitude dynamically around active playhead during playback
+            val dynamicBoost = if (isNearPlayhead) {
+                (1f - distanceToHead / 0.08f) * liveAmplitude * 0.35f
+            } else 0f
+            val finalRatio = (baseRatio.coerceIn(0.12f, 1f) + dynamicBoost).coerceIn(0.14f, 1f)
+
+            val barH = size.height * finalRatio
             val x = idx * step + (step - barWidth) / 2f
             val y = (size.height - barH) / 2f
-            val color = if (isPlaying && idx % 2 == 0) accentColor else accentColor.copy(alpha = 0.55f)
+
+            val color = when {
+                isNearPlayhead -> CyanPulse
+                isPlayed -> accentColor
+                isPlaying -> accentColor.copy(alpha = 0.30f)
+                else -> accentColor.copy(alpha = 0.58f)
+            }
             drawRoundRect(
                 color = color,
+                topLeft = Offset(x, y),
+                size = Size(barWidth, barH),
+                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+    }
+}
+
+@Composable
+fun RecordingWaveformVisualizer(
+    amplitudes: List<Float>,
+    modifier: Modifier = Modifier,
+    slotCount: Int = 36
+) {
+    val activeAccent = MaterialTheme.colorScheme.primary
+    Canvas(modifier = modifier.height(32.dp)) {
+        val step = size.width / slotCount.coerceAtLeast(1)
+        val barWidth = (step * 0.56f).coerceIn(3f, 7f)
+        val paddedStart = (slotCount - amplitudes.size).coerceAtLeast(0)
+
+        for (slot in 0 until slotCount) {
+            val sampleIdx = slot - paddedStart
+            val hasSample = sampleIdx in amplitudes.indices
+            val ratio = if (hasSample) amplitudes[sampleIdx].coerceIn(0.12f, 1f) else 0.12f
+            val barH = size.height * ratio
+            val x = slot * step + (step - barWidth) / 2f
+            val y = (size.height - barH) / 2f
+            val isHead = hasSample && sampleIdx >= amplitudes.lastIndex - 2
+            val barColor = when {
+                isHead -> CoralRed
+                hasSample -> activeAccent
+                else -> activeAccent.copy(alpha = 0.22f)
+            }
+            drawRoundRect(
+                color = barColor,
                 topLeft = Offset(x, y),
                 size = Size(barWidth, barH),
                 cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)

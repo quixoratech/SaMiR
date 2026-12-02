@@ -62,6 +62,7 @@ test("UsersPublic & UsersPrivate enforce PII isolation and strict schema", async
       avatarColor: 1,
       publicKey: "pub_key_base64",
       online: true,
+      lastSeenAtMillis: Date.now() - 2000,
       lastSeenPrivacy: "everyone",
       onlinePrivacy: "everyone",
       photoPrivacy: "everyone",
@@ -69,6 +70,15 @@ test("UsersPublic & UsersPrivate enforce PII isolation and strict schema", async
       readReceiptsEnabled: true,
       createdAt: ts,
       updatedAt: ts,
+    })
+  );
+
+  // Alice can update online presence and lastSeenAtMillis
+  await assertSucceeds(
+    aliceDb.collection("usersPublic").doc(ALICE_UID).update({
+      online: false,
+      lastSeenAtMillis: Date.now() - 1000,
+      updatedAt: new Date(Date.now() - 1000),
     })
   );
 
@@ -177,17 +187,93 @@ test("Conversations & Messages enforce membership and query alignment", async ()
     charlieDb.collection("conversations").doc(convId).collection("messages").doc("msg_1").get()
   );
 
-  // Bob can react/mark read, but cannot edit Alice's message text
+  // Bob can react/mark delivered & read with timestamp maps, but cannot edit Alice's message text
   await assertSucceeds(
     bobDb.collection("conversations").doc(convId).collection("messages").doc("msg_1").update({
+      deliveredToUids: [ALICE_UID, BOB_UID],
+      [`deliveredAtMillis.${BOB_UID}`]: Date.now() - 1200,
       readByUids: [ALICE_UID, BOB_UID],
+      [`readAtMillis.${BOB_UID}`]: Date.now() - 1000,
       updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  // Alice can forward with original timestamp metadata
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc(convId).collection("messages").doc("msg_fwd").set({
+      convId,
+      senderUid: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      text: "Forwarded text",
+      forwardedFrom: "Charlie",
+      forwardedOriginalTimestampMillis: Date.now() - 3600000,
+      encrypted: false,
+      reactions: {},
+      starredByUids: [],
+      readByUids: [ALICE_UID],
+      deliveredToUids: [ALICE_UID],
+      readAtMillis: { [ALICE_UID]: Date.now() - 500 },
+      deliveredAtMillis: { [ALICE_UID]: Date.now() - 500 },
+      edited: false,
+      deleted: false,
+      viewCount: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc(convId).collection("messages").doc("msg_voice_url").set({
+      convId,
+      senderUid: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "voice",
+      text: "Voice note (5s)",
+      mediaName: "voice_note.m4a",
+      mediaMimeType: "audio/mp4",
+      mediaSizeBytes: 18432,
+      mediaDurationSec: 5,
+      mediaUrl: "https://firebasestorage.googleapis.com/v0/b/demo-no-project.firebasestorage.app/o/voice_notes%2Fmsg_voice_url.m4a?alt=media&token=abc",
+      encrypted: false,
+      reactions: {},
+      starredByUids: [],
+      readByUids: [ALICE_UID],
+      deliveredToUids: [ALICE_UID],
+      edited: false,
+      deleted: false,
+      viewCount: 1,
+      createdAt: ts,
+      updatedAt: ts,
     })
   );
   await assertFails(
     bobDb.collection("conversations").doc(convId).collection("messages").doc("msg_1").update({
       text: "Tampered by Bob",
       updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Group creation with photoBase64 and multiple members succeeds
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("group_design_team").set({
+      type: "group",
+      visibility: "private",
+      title: "Design Team",
+      description: "Core group",
+      photoBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      ownerUid: ALICE_UID,
+      adminUids: [ALICE_UID],
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      disappearingSeconds: 0,
+      announcementOnly: false,
+      slowModeSeconds: 0,
+      allowMemberMedia: true,
+      allowMemberPolls: true,
+      lastMessagePreview: "Group created",
+      lastMessageSenderUid: ALICE_UID,
+      createdAt: ts,
+      updatedAt: ts,
     })
   );
 });

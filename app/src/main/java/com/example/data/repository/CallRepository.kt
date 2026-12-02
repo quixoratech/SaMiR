@@ -92,13 +92,19 @@ class CallRepository(
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val callId = "call_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val all = (listOf(uid) + participantUids).distinct().take(12)
+        val normalizedType = when (callType) {
+            "group_audio" -> "groupAudio"
+            "group_video" -> "groupVideo"
+            "audio", "video", "groupAudio", "groupVideo" -> callType
+            else -> if (callType.contains("video", ignoreCase = true)) "video" else "audio"
+        }
         return try {
             db.collection("calls").document(callId).set(
                 mapOfNonNull(
                     "callerUid" to uid,
                     "callerName" to callerName.take(60),
                     "participantUids" to all,
-                    "callType" to callType,
+                    "callType" to normalizedType,
                     "status" to "ringing",
                     "offerSdp" to offerSdp?.take(64_000),
                     "durationSeconds" to 0L,
@@ -153,6 +159,17 @@ class CallRepository(
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, "calls/$callId/candidates/$candId")
             Result.failure(e)
+        }
+    }
+
+    suspend fun getCallById(callId: String): CallSession? {
+        return try {
+            db.collection("calls").document(callId).get().await()
+                .toObject(CallSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
 

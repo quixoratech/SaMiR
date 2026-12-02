@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
@@ -9,6 +10,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.example.core.CryptoEngine
 import com.example.core.OperationType
@@ -97,10 +99,18 @@ class AuthRepository(
                 } else {
                     onUnauthenticated()
                 }
+            } catch (_: NoCredentialException) {
+                onUnauthenticated()
             } catch (_: Exception) {
                 onUnauthenticated()
             }
         }
+    }
+
+    private tailrec fun Context.findActivity(): Activity? = when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
     }
 
     fun onGoogleSignInClicked(
@@ -117,11 +127,16 @@ class AuthRepository(
             onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
             return
         }
+        val activity = context.findActivity()
+        if (activity == null) {
+            onAuthError("Unable to launch Google Sign-In from this context")
+            return
+        }
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
         val request = GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
         scope.launch {
             try {
-                val cred = credentialManager.getCredential(context as Activity, request).credential
+                val cred = credentialManager.getCredential(activity, request).credential
                 if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                     auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
@@ -132,6 +147,9 @@ class AuthRepository(
             } catch (e: GetCredentialCancellationException) {
                 Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
                 onAuthCancelled()
+            } catch (e: NoCredentialException) {
+                Log.w("Auth", "No Google credentials available on device", e)
+                onAuthError("No Google account found on this device. Please add a Google account in device Settings.")
             } catch (e: Exception) {
                 Log.e("Auth", "Google Sign-In failed", e)
                 onAuthError(e.localizedMessage ?: "Sign in failed")
@@ -151,7 +169,13 @@ class AuthRepository(
                     if (!uid.isNullOrBlank()) {
                         runCatching {
                             db.collection("usersPublic").document(uid)
-                                .update(mapOf("online" to false, "updatedAt" to serverTs()))
+                                .update(
+                                    mapOf(
+                                        "online" to false,
+                                        "lastSeenAtMillis" to System.currentTimeMillis(),
+                                        "updatedAt" to serverTs()
+                                    )
+                                )
                                 .await()
                         }
                     }
@@ -190,6 +214,7 @@ class AuthRepository(
             val finalProfile: UserPublic
 
             if (!existingPub.exists()) {
+                val now = System.currentTimeMillis()
                 val payload = mapOfNonNull(
                     "userId" to uid,
                     "username" to defaultUsername,
@@ -198,6 +223,7 @@ class AuthRepository(
                     "avatarColor" to avatarColor,
                     "publicKey" to pubKey,
                     "online" to true,
+                    "lastSeenAtMillis" to now,
                     "lastSeenPrivacy" to "everyone",
                     "onlinePrivacy" to "everyone",
                     "photoPrivacy" to "everyone",
@@ -215,11 +241,17 @@ class AuthRepository(
                     bio = "Connected via Gmail on SaMiR",
                     avatarColor = avatarColor,
                     publicKey = pubKey,
-                    online = true
+                    online = true,
+                    lastSeenAtMillis = now
                 )
             } else {
                 publicRef.update(
-                    mapOf("online" to true, "publicKey" to pubKey, "updatedAt" to serverTs())
+                    mapOf(
+                        "online" to true,
+                        "lastSeenAtMillis" to System.currentTimeMillis(),
+                        "publicKey" to pubKey,
+                        "updatedAt" to serverTs()
+                    )
                 ).await()
                 finalProfile = existingPub.toObject(UserPublic::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     ?: UserPublic(id = uid, userId = uid, username = defaultUsername, displayName = displayName)
@@ -339,6 +371,21 @@ class AuthRepository(
         }
     }
 
+    fun observePeerPublicProfile(peerUid: String): Flow<UserPublic?> =
+        db.collection("usersPublic").document(peerUid)
+            .snapshots()
+            .map { it.toObject(UserPublic::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                if (auth.currentUser != null) {
+                    handleFirestoreError(firestoreError ?: error, OperationType.GET, "usersPublic/$peerUid")
+                }
+                emit(null)
+            }
+
     suspend fun updateProfileSettings(
         uid: String,
         displayName: String,
@@ -377,7 +424,13 @@ class AuthRepository(
         return try {
             if (auth.currentUser?.uid != uid) return Result.success(Unit)
             db.collection("usersPublic").document(uid)
-                .update(mapOf("online" to online, "updatedAt" to serverTs()))
+                .update(
+                    mapOf(
+                        "online" to online,
+                        "lastSeenAtMillis" to System.currentTimeMillis(),
+                        "updatedAt" to serverTs()
+                    )
+                )
                 .await()
             Result.success(Unit)
         } catch (e: CancellationException) {

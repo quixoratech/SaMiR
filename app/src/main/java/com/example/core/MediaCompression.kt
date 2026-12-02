@@ -63,6 +63,29 @@ object MediaCompression {
         }
     }
 
+    fun compressAvatarUri(context: Context, uri: Uri): String? {
+        return try {
+            val inputBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            val bitmap = BitmapFactory.decodeByteArray(inputBytes, 0, inputBytes.size) ?: return null
+            val maxDim = 320f
+            val scale = max(bitmap.width, bitmap.height).toFloat() / maxDim
+            val scaled = if (scale > 1f) {
+                Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width / scale).toInt().coerceAtLeast(1),
+                    (bitmap.height / scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else bitmap
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 76, out)
+            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            if (b64.length <= 190_000) b64 else b64.take(190_000)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun encodeDocumentUri(context: Context, uri: Uri, maxBytes: Int = 1_500_000): EncodedMediaPayload? {
         return try {
             val resolver = context.contentResolver

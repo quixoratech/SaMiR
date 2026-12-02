@@ -1,7 +1,9 @@
 package com.example.webrtc
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.util.Log
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -139,6 +141,10 @@ class WebRtcCallManager(
         localVideoTrack?.addSink(renderer)
     }
 
+    fun detachLocalVideoRenderer(renderer: SurfaceViewRenderer) {
+        localVideoTrack?.removeSink(renderer)
+    }
+
     fun createOffer(onOfferCreated: (String) -> Unit) {
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
@@ -194,14 +200,33 @@ class WebRtcCallManager(
     private fun configureAudioForCall(speakerOn: Boolean) {
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = speakerOn
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val targetType = if (speakerOn) {
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                } else {
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                val device = audioManager.availableCommunicationDevices
+                    .firstOrNull { it.type == targetType }
+                if (device != null) {
+                    audioManager.setCommunicationDevice(device)
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = speakerOn
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = speakerOn
+            }
         } catch (_: Exception) {
         }
     }
 
     fun release() {
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { audioManager.clearCommunicationDevice() }
+            }
             videoCapturer?.stopCapture()
             videoCapturer?.dispose()
             videoCapturer = null

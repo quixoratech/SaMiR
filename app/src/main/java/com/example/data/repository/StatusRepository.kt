@@ -140,4 +140,67 @@ class StatusRepository(
             Result.failure(e)
         }
     }
+
+    suspend fun deleteStatus(statusId: String): Result<Unit> {
+        return try {
+            db.collection("statuses").document(statusId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "statuses/$statusId")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendReplyToStatus(
+        status: StatusStory,
+        replyText: String,
+        myName: String,
+        chatRepo: ChatRepository
+    ): Result<String> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        if (replyText.isBlank() || status.authorUid == uid) {
+            return Result.failure(IllegalArgumentException("Cannot reply to this status"))
+        }
+        return try {
+            val publicSnap = runCatching {
+                db.collection("usersPublic").document(status.authorUid).get().await()
+            }.getOrNull()
+            val peerLookup = com.example.data.model.UserLookup(
+                id = status.authorUid,
+                userId = status.authorUid,
+                username = publicSnap?.getString("username").orEmpty().ifBlank {
+                    status.authorName.lowercase().replace(" ", "_")
+                },
+                displayName = publicSnap?.getString("displayName").orEmpty().ifBlank { status.authorName },
+                publicKey = publicSnap?.getString("publicKey").orEmpty(),
+                avatarColor = publicSnap?.getLong("avatarColor") ?: status.authorAvatarColor
+            )
+            val convRes = chatRepo.openOrCreateDirectChat(myName, peerLookup)
+            val convId = convRes.getOrElse { return Result.failure(it) }
+            val convSnap = db.collection("conversations").document(convId).get().await()
+            val conv = convSnap.toObject(
+                com.example.data.model.Conversation::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ) ?: return Result.failure(IllegalStateException("Conversation not found"))
+
+            val snippet = status.caption?.takeIf { it.isNotBlank() }
+                ?: status.textContent?.takeIf { it.isNotBlank() }
+                ?: if (status.type == "voice") "Voice Status" else "Photo Status"
+            chatRepo.sendMessage(
+                conv = conv,
+                senderName = myName,
+                type = "text",
+                plaintext = replyText.trim(),
+                peerPublicKey = peerLookup.publicKey.ifBlank { null },
+                replyToId = status.id,
+                replyToPreview = "Status: $snippet"
+            ).map { convId }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 }
