@@ -74,8 +74,11 @@ jobs:
             fi
           fi
 
-      - name: Run unit tests and build Debug APK
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+      - name: Build Debug APK
+        run: gradle :app:assembleDebug --console=plain --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest --console=plain --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
 
       - name: Verify and package SaMiR.apk
         shell: bash
